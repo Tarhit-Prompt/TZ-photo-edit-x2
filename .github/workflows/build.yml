@@ -1,0 +1,143 @@
+name: Android Debug APK Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-detect Android module, Java version, and Gradle version
+        id: detect
+        shell: bash
+        run: |
+          rm -f local.properties
+          python3 - <<'PY'
+          import os, re, glob
+
+          # 1. Auto-detect Android application module (com.android.application)
+          candidates = []
+          for path in sorted(glob.glob("**/build.gradle*", recursive=True)):
+              parts = path.replace("\\", "/").split("/")
+              if any(p in (".gradle", "build", "buildSrc", "node_modules") for p in parts):
+                  continue
+              if os.path.basename(path) not in ("build.gradle", "build.gradle.kts"):
+                  continue
+              text = open(path, encoding="utf-8", errors="ignore").read()
+              if "com.android.application" in text:
+                  mod_dir = os.path.dirname(path) or "."
+                  candidates.append((mod_dir, path, text))
+
+          if not candidates:
+              raise SystemExit("ERROR: Could not find any module with com.android.application")
+
+          chosen = next((c for c in candidates if c[0] == "app"), candidates[0])
+          mod_dir, build_file, build_text = chosen
+
+          if mod_dir == ".":
+              task_prefix = ""
+              apk_dir = "build/outputs/apk/debug"
+          else:
+              gradle_path = ":" + mod_dir.replace("/", ":")
+              task_prefix = gradle_path + ":"
+              apk_dir = f"{mod_dir}/build/outputs/apk/debug"
+
+          # 2. Auto-detect Java version from module build file
+          java_version = "17"
+          m = re.search(r"JavaVersion\.VERSION_([0-9_]+)", build_text)
+          if m:
+              ver = m.group(1)
+              java_version = "8" if ver in ("1_8", "8") else ver
+          else:
+              m = re.search(r'jvmTarget\s*(?:=|\.set\()\s*["\']([^"\']+)["\']', build_text)
+              if m:
+                  ver = m.group(1)
+                  java_version = "8" if ver in ("1.8", "8") else ver
+              else:
+                  m = re.search(r"JavaLanguageVersion\.of\((\d+)\)", build_text)
+                  if m:
+                      java_version = m.group(1)
+
+          # 3. Auto-detect Gradle version from gradle-wrapper.properties
+          gradle_version = "8.9"
+          wrapper_props = "gradle/wrapper/gradle-wrapper.properties"
+          if os.path.isfile(wrapper_props):
+              wtext = open(wrapper_props, encoding="utf-8", errors="ignore").read()
+              wm = re.search(r"gradle-([0-9]+(?:\.[0-9]+)*)-(?:bin|all)\.zip", wtext)
+              if wm:
+                  gradle_version = wm.group(1)
+
+          has_wrapper = (
+              os.path.isfile("gradlew")
+              and os.path.isfile("gradle/wrapper/gradle-wrapper.jar")
+          )
+
+          print(f"Detected module_dir={mod_dir}, task_prefix={task_prefix}, java_version={java_version}, gradle_version={gradle_version}, has_wrapper={has_wrapper}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"module_dir={mod_dir}\n")
+              out.write(f"task_prefix={task_prefix}\n")
+              out.write(f"apk_dir={apk_dir}\n")
+              out.write(f"java_version={java_version}\n")
+              out.write(f"gradle_version={gradle_version}\n")
+              out.write(f"has_wrapper={'true' if has_wrapper else 'false'}\n")
+          PY
+
+      - name: Setup JDK ${{ steps.detect.outputs.java_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ steps.detect.outputs.java_version }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.detect.outputs.gradle_version }}
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          TASK="${{ steps.detect.outputs.task_prefix }}assembleDebug"
+          echo "Building task: $TASK"
+          if [ "${{ steps.detect.outputs.has_wrapper }}" = "true" ]; then
+            chmod +x ./gradlew
+            ./gradlew "$TASK" --stacktrace --no-daemon
+          else
+            echo "gradle-wrapper.jar is absent; using Gradle ${{ steps.detect.outputs.gradle_version }} CLI."
+            gradle "$TASK" --stacktrace --no-daemon
+          fi
+
+      - name: Locate Debug APK
+        id: locate
+        shell: bash
+        run: |
+          APK_PATH=$(find "${{ steps.detect.outputs.apk_dir }}" -maxdepth 2 -type f -name "*.apk" 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find . -path "*/build/outputs/apk/debug/*.apk" -type f 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: No debug APK was generated."
+            exit 1
+          fi
+          echo "Found debug APK: $APK_PATH"
+          ls -lh "$APK_PATH"
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk
+          path: ${{ steps.locate.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
