@@ -1,0 +1,15 @@
+node_modules/
+build/
+**/build/
+.gradle/
+local.properties
+.idea/
+*.iml
+.cxx/
+captures/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
